@@ -11,6 +11,7 @@ from .archive import verified_backup
 from .documents import read_document
 from .images import decode_dat, find_image_keys, normalized_image
 from .knowledge import digest, message_digest
+from .records import is_merged_record, paginate_merged_record
 from .video import VIDEO_SUFFIXES, read_video
 
 
@@ -61,15 +62,18 @@ def read_for_client(reader, message, start, member, visual_offset, force=False):
         except FileNotFoundError as exc:
             backup = None
             result['detail']['backup_note'] = str(exc)
-        if not backup and loc['account'] != reader.source.account:
+        kind = loc['type'] & 0xffffffff
+        merged_record = kind == 49 and is_merged_record(message.get('raw') or '')
+        if not backup and not (merged_record and not member) and loc['account'] != reader.source.account:
             raise ValueError('当前连接账户与这条消息的账户不同。')
         images = []
         def collect(path):
             images.append(Path(path))
             return f'[附图 {len(images)}，交由当前客户端识读；此标记不是图片正文]'
 
-        kind = loc['type'] & 0xffffffff
         is_video_content = False
+        receipt_path = None
+        listing = False
         if kind == 3:
             if start or member:
                 raise ValueError('图片不使用 start/member；附图分页使用 visual_offset。')
@@ -115,6 +119,78 @@ def read_for_client(reader, message, start, member, visual_offset, force=False):
                     raise ValueError('读取期间视频附件发生变化，请重试。')
                 result['detail']['video_downloaded'] = True
                 result['detail']['video_path'] = str(path)
+        elif merged_record:
+            if not member:
+                document = paginate_merged_record(message['raw'], start=start)
+                folder = folder / 'record' / str(start)
+                folder.mkdir(parents=True, exist_ok=True)
+                page_file = folder / 'page.txt'
+                page_file.write_text('\n\n'.join(p['text'] for p in document['parts']), 'utf-8')
+                path = page_file
+                receipt_path = page_file
+                result['detail']['record_title'] = document['title']
+            else:
+                item, target_path, quality, inner_zip_member = reader._record_member_path(message, loc, member)
+                result['detail'].update(
+                    record_member=item['member'], record_item_kind=item['media_kind'],
+                    record_sender=item['sender'], record_time=item['time'], quality=quality,
+                )
+                m_hash = hashlib.sha256(member.encode()).hexdigest()[:16]
+                if item['datatype'] == '2':
+                    if start > 0:
+                        raise ValueError('图片不使用 start；附图分页使用 visual_offset。')
+                    folder = folder / 'record_member' / m_hash
+                    folder.mkdir(parents=True, exist_ok=True)
+                    path = reader._decode_image_file(target_path, folder / 'image.png')
+                    images.append(path)
+                    document = {'start': 0, 'total_units': 1, 'next_start': None, 'unit': '合并转发内嵌图片', 'parts': []}
+                elif item['datatype'] == '4':
+                    is_video_content = True
+                    path = target_path
+                    if quality == 'thumbnail':
+                        if start > 0:
+                            raise ValueError('本机仅有视频封面缩略图，没有更多视频片段；请先在微信下载原视频后重试。')
+                        folder = folder / 'record_member' / m_hash
+                        folder.mkdir(parents=True, exist_ok=True)
+                        path = reader._decode_image_file(target_path, folder / 'thumbnail.png')
+                        images.append(path)
+                        document = {
+                            'start': 0, 'total_units': 1, 'next_start': None,
+                            'unit': '视频封面缩略图（原视频未下载）',
+                            'parts': [{'index': 0, 'text': '[仅本地封面缩略图] 合并转发中的原视频尚未在微信下载或已被清理，请先在微信中打开加载后重试。'}],
+                        }
+                        result['detail']['video_downloaded'] = False
+                    else:
+                        source_hash = file_digest(path)
+                        folder = folder / 'record_member' / m_hash / source_hash[:16] / str(start)
+                        folder.mkdir(parents=True, exist_ok=True)
+                        document = read_video(path, folder, collect, transcribe=reader._transcribe_wav, start=start, count=1, force=force)
+                        if file_digest(path) != source_hash:
+                            raise ValueError('读取期间视频附件发生变化，请重试。')
+                        result['detail']['video_downloaded'] = True
+                        result['detail']['video_path'] = str(path)
+                else:
+                    path = target_path
+                    source_hash = file_digest(path)
+                    folder = folder / 'record_member' / m_hash / source_hash[:16] / str(start)
+                    folder.mkdir(parents=True, exist_ok=True)
+                    target = path
+                    if inner_zip_member:
+                        with zipfile.ZipFile(path) as archive:
+                            info = archive.getinfo(inner_zip_member)
+                            if info.file_size > 100 * 1024 * 1024:
+                                raise ValueError('此压缩包成员超过 100 MB，请先单独提取后处理。')
+                            blob = archive.read(inner_zip_member)
+                        target = folder / ('member' + Path(inner_zip_member).suffix)
+                        target.write_bytes(blob)
+                    is_video_content = target.suffix.lower() in VIDEO_SUFFIXES
+                    document = read_document(target, folder, collect, start, count=1, transcribe=reader._transcribe_wav, force=force)
+                    if is_video_content:
+                        result['detail']['video_downloaded'] = True
+                        result['detail']['video_path'] = str(target)
+                    if file_digest(path) != source_hash:
+                        raise ValueError('读取期间附件发生变化，请重试。')
+                    listing = not inner_zip_member and path.suffix.lower() == '.zip'
         else:
             path = Path(backup['path']) if backup else reader._file_path(message, loc)
             source_hash = file_digest(path)
@@ -138,13 +214,13 @@ def read_for_client(reader, message, start, member, visual_offset, force=False):
                 result['detail']['video_path'] = str(target)
             if file_digest(path) != source_hash:
                 raise ValueError('读取期间附件发生变化，请重试。')
+            listing = not member and path.suffix.lower() == '.zip'
         if visual_offset > len(images) or (images and visual_offset == len(images)):
             raise ValueError('visual_offset 超出当前页的附图范围。')
         selected = images[visual_offset:visual_offset + 2]
         result['images'] = [dict(index=visual_offset+i+1, **delivery_image(p)) for i, p in enumerate(selected)]
-        result['path'] = str(path)
+        result['path'] = '' if (merged_record and not member) else str(path)
         result['text'] = '\n\n'.join(p['text'] for p in document['parts'])
-        listing = kind == 49 and not member and path.suffix.lower() == '.zip'
         result['status'] = 'listed' if listing else 'prepared' if images else 'partial' if document['next_start'] is not None else 'ready'
         result['detail'].update({k: v for k, v in document.items() if k != 'parts'})
         if is_video_content:
@@ -154,10 +230,15 @@ def read_for_client(reader, message, start, member, visual_offset, force=False):
             else:
                 method = '视频音轨本地 Whisper 转写；关键帧交由当前客户端识读，无需 Codex CLI。'
                 note = 'prepared 只表示本段关键帧已准备。必须实际看到图片才能引用画面内容；未展示时用当前客户端读图工具打开 images[].original_path（支持视频的客户端也可查看 video_path）。先按 next_visual_offset 补齐本段附图，再按 next_start 读取下一段视频。'
+        elif merged_record and not member:
+            method = '合并转发聊天记录 XML 本地解析与分页提取。'
+            note = ('合并转发聊天记录正文已按页提取。内嵌图片/文件/视频尚未读取正文，需要时传 member="<编号>" 调用 read_attachment 读取。'
+                    if document.get('embedded_attachments') else '合并转发聊天记录正文已按页提取；按 next_start 翻页。')
         else:
             method = '文本本地提取；附图由当前客户端识读，无需 Codex CLI。'
             note = 'prepared 只表示图片已准备。必须实际看到图片才能引用图中内容；未展示时用当前客户端读图工具打开 original_path。缩小图看不清时补读原图，不猜字。先读完当前页附图，再按 next_start 继续。'
-        result['detail'].update(filename=path.name, archive_members_only=listing,
+        result['detail'].update(filename=(document.get('title', '聊天记录') if (merged_record and not member) else path.name),
+                                archive_members_only=listing,
                                 visual_offset=visual_offset, total_images=len(images),
                                 next_visual_offset=visual_offset+len(selected) if visual_offset+len(selected)<len(images) else None,
                                 method=method, note=note)
@@ -167,10 +248,11 @@ def read_for_client(reader, message, start, member, visual_offset, force=False):
             if current is None or message_digest(dict(current)) != message_digest(message):
                 raise ValueError('读取期间消息发生变化，请重试。')
             db.execute('INSERT OR REPLACE INTO media VALUES (?,?,?,?,?,?,?)',
-                       (mid, result['status'], message['kind'], str(path), result['text'],
+                       (mid, result['status'], message['kind'], result['path'], result['text'],
                         json.dumps(result['detail'], ensure_ascii=False), int(time.time())))
         if not listing and (result['text'] or selected):
-            files = {str(path): file_digest(path)}
+            source_file = receipt_path or path
+            files = {str(source_file): file_digest(source_file)}
             files.update({i['path']: i['sha256'] for i in result['images']})
             coverage = {'kind': 'client_content', 'member': member, 'indices': [start],
                         'image_indices': [i['index'] for i in result['images']],

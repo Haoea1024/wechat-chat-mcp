@@ -255,6 +255,7 @@ Codex 已有本机使用验证；WorkBuddy 5.9.3 已验证原生工具可见及�
 - 图片：默认随工具结果返回图片及原图路径，由当前客户端识读。未实际看到图片时不得声称已读。
 - 语音：返回带时间点的本地转写结果。
 - 视频：同时支持微信视频消息与作为文件发来的常见视频（MP4/MOV/MKV/WEBM 等）。按每段最多 30 秒分页，用本地 `ffmpeg` 抽帧并通过 MCP 图片交由当前客户端识读（同时返回 `images[].original_path` 与 `detail.video_path`），音轨由本地 Whisper 转写并标注绝对时间点；按 `detail.next_start` 继续读下一段。若视频未在微信中点击下载且仅有本地封面，会标明 `quality=thumbnail`，不可冒充看完原视频。
+- 合并转发聊天记录：同步或升级打开库时自动将 `<recorditem>` 中的各条文字、发送人、时间、引用回复与嵌套聊天记录展开为可读可搜正文；较长记录可调用 `read_attachment(message_id)` 分页查看并列出 `detail.embedded_attachments`，再传 `member="<编号>"` 读取其中内嵌的图片、文件或视频（内嵌压缩包成员传 `member="<编号>::<路径>"`）。
 - 文档：默认一次一页/段，最多两张附图；同页图片按 `detail.next_visual_offset` 继续（保留 `start/member`），再按 `detail.next_start` 翻页。
 - ZIP：先列成员名，再传入 `member` 读取指定成员；默认分页指针在 `detail.next_start`，旧独立模型模式的成员结果在顶层 `next_start`。
 - `force=true`：需要重新提取/识读时使用，不必每次都打开。

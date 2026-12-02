@@ -5,6 +5,7 @@ import time
 from .work import resolve_project
 from .discovery import scope, text_clause
 from .knowledge import review_source
+from .records import is_merged_record
 
 
 def public_message(store,message,include_attachment_text=False):
@@ -21,13 +22,17 @@ def public_message(store,message,include_attachment_text=False):
                 truncated=len(media[0]['text'])>12000,detail={k:v for k,v in json.loads(media[0]['detail']).items() if k not in {'parts','original_path','members'}})
         else:result['attachment']['note']='正文未在本页返回；需要时调用 read_attachment。'
     elif is_attachment(message):
-        result['attachment']={'status':'not_read','text':'附件尚未读取；用 read_attachment(message_id) 读取，不能仅凭标题总结正文。'}
+        if message['kind']=='链接/文件' and is_merged_record(message['raw']):
+            result['attachment']={'status':'not_read','text':'合并转发聊天记录：文字正文已在消息中展开（过长时可 read_attachment 分页读取）；若含内嵌图片/文件/视频，传 member="<编号>" 调用 read_attachment 读取。'}
+        else:
+            result['attachment']={'status':'not_read','text':'附件尚未读取；用 read_attachment(message_id) 读取，不能仅凭标题总结正文。'}
     return result
 
 
 def is_attachment(message):
     if message['kind'] in {'图片','语音','视频'}:return True
-    return message['kind']=='链接/文件' and '<type>6</type>' in message['raw']
+    if message['kind']!='链接/文件':return False
+    return '<type>6</type>' in message['raw'] or is_merged_record(message['raw'])
 
 
 def bounded_messages(store,rows,max_chars=12000):
@@ -120,7 +125,7 @@ def search_messages(store,query='',chat_ids=None,project=None,keywords=None,days
 
 def attachments(store,project=None,offset=0,limit=40,max_chars=12000):
     limit=max(1,min(limit,100));offset=max(0,offset)
-    sql="SELECT * FROM messages WHERE (kind IN ('图片','语音','视频') OR (kind='链接/文件' AND raw LIKE '%<type>6</type>%'))";params=[]
+    sql="SELECT * FROM messages WHERE (kind IN ('图片','语音','视频') OR (kind='链接/文件' AND (raw LIKE '%<type>6</type>%' OR raw LIKE '%<type>19</type>%' OR raw LIKE '%<recorditem>%')))";params=[]
     if project:
         p=resolve_project(store,project)
         sql+=' AND chat_id IN (SELECT chat_id FROM project_chats WHERE project_id=? AND excluded=0)';params.append(p['id'])

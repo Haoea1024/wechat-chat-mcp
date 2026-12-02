@@ -77,6 +77,30 @@ class Store:
                 db.execute("ALTER TABLE messages ADD COLUMN locator TEXT DEFAULT '{}'")
             if 'feedback_ids' not in {row[1] for row in db.execute('PRAGMA table_info(items)')}:
                 db.execute("ALTER TABLE items ADD COLUMN feedback_ids TEXT DEFAULT '[]'")
+        self._upgrade_merged_records()
+
+    def _upgrade_merged_records(self):
+        """Backfill readable text for already-synced merged forwarded chat records."""
+        rows = self.rows(
+            "SELECT id,text,raw FROM messages WHERE kind='链接/文件' "
+            "AND (text='[链接/文件]' OR text LIKE '[链接/文件] %') "
+            "AND (raw LIKE '%<type>19</type>%' OR raw LIKE '%<recorditem>%')"
+        )
+        if not rows:
+            return
+        from .records import format_merged_record_text, is_merged_record
+        updates = []
+        for row in rows:
+            if not is_merged_record(row['raw']):
+                continue
+            formatted = format_merged_record_text(row['raw'])
+            if formatted and formatted != row['text']:
+                updates.append((formatted, row['id']))
+        if not updates:
+            return
+        with self.connect() as db:
+            db.executemany('UPDATE messages SET text=? WHERE id=?', updates)
+            db.executemany("DELETE FROM media WHERE message_id=? AND status='error'", [(mid,) for _, mid in updates])
 
     @contextmanager
     def connect(self):

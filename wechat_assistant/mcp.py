@@ -189,7 +189,7 @@ def create_server(root=None):
 
     @server.tool()
     def read_attachment(message_id: int,start: int=0,force: bool=False,member: str | None=None,visual_offset: int=0) -> CallToolResult:
-        """读取精确消息附件（图片、语音、视频、文档与ZIP）。默认文本本地提取、语音与视频音轨本地Whisper转写，图片与视频关键帧直接随工具结果返回给当前客户端识读，无需 Codex CLI。prepared 表示附图已准备，不能冒充已识读。客户端未显示图片时用自身读图工具打开 images.original_path（支持视频的客户端也可查看 detail.video_path）。每次一页/段（视频每段最多30秒）、最多两张附图；按 detail.next_visual_offset（保留start/member）补当前页/段图片，再按 detail.next_start 翻页并重置visual_offset。未下载的视频若仅有本地封面会标明 thumbnail。ZIP 先列成员，再用 member 读取。missing/error 不代表空内容。"""
+        """读取精确消息附件（图片、语音、视频、文档、ZIP与合并转发聊天记录）。默认文本本地提取、语音与视频音轨本地Whisper转写，图片与视频关键帧直接随工具结果返回给当前客户端识读，无需 Codex CLI。prepared 表示附图已准备，不能冒充已识读。客户端未显示图片时用自身读图工具打开 images.original_path（支持视频的客户端也可查看 detail.video_path）。每次一页/段（视频每段最多30秒）、最多两张附图；按 detail.next_visual_offset（保留start/member）补当前页/段图片，再按 detail.next_start 翻页并重置visual_offset。未下载的视频若仅有本地封面会标明 thumbnail。ZIP 先列成员再用 member 读取；合并转发聊天记录默认分页读取正文并列出 detail.embedded_attachments，传 member="<编号>" 可继续读取内嵌图片、文件或视频（内嵌ZIP成员用 "<编号>::<路径>"）。missing/error 不代表空内容。"""
         from .client_media import tool_result
         _, reader.config = load(root)
         return tool_result(reader.read(message_id,start,force,member,visual_offset))

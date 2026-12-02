@@ -13,8 +13,9 @@ from pathlib import Path
 from xml.etree import ElementTree as ET
 
 from .documents import read_document
-from .images import decode_dat, find_image_keys, normalized_image
+from .images import decode_dat, find_image_keys, image_header, normalized_image
 from .model import Model, ANSWER_SCHEMA
+from .records import is_merged_record, paginate_merged_record, parse_merged_record
 from .source import WeChatSource
 from .knowledge import message_digest,record_attachment_receipt
 from .archive import copy_attachment,verified_backup
@@ -108,6 +109,26 @@ def _file_md5(path):
     with Path(path).open('rb') as stream:
         for chunk in iter(lambda:stream.read(1024*1024),b''):digest.update(chunk)
     return digest.hexdigest()
+
+
+def record_dir_identifier(blob):
+    """Extract Rec subfolder name from PackedInfoData.info.dir (field 9 -> field 1)."""
+    if not blob:return ''
+    try:
+        top=protobuf_fields(blob)
+    except ValueError:
+        return ''
+    for item in top.get(9,[]):
+        if not isinstance(item,bytes):continue
+        try:
+            for val in protobuf_fields(item).get(1,[]):
+                if not isinstance(val,bytes):continue
+                name=val.decode('utf-8',errors='ignore').strip()
+                if name and '/' not in name and '\\' not in name and name not in {'.','..'} and Path(name).name==name:
+                    return name
+        except ValueError:
+            pass
+    return ''
 
 
 class MediaReader:
@@ -348,10 +369,136 @@ class MediaReader:
 
     def _decode_image_file(self,path,destination):
         data=Path(path).read_bytes()
-        if Path(path).suffix.lower()=='.dat':
+        if not image_header(data):
             keys=find_image_keys(self.root,Path(self.source.db_dir).parent) if data[:6]==bytes.fromhex('070856320807') else (None,None)
             data=decode_dat(data,*keys)
         return normalized_image(data,destination)
+
+    def _record_member_path(self,message,loc,member):
+        parsed=parse_merged_record(message.get('raw') or '')
+        if not parsed:raise ValueError('无法解析此合并转发聊天记录。')
+        if '::' in member:
+            item_key,inner_zip_member=member.split('::',1)
+        else:
+            item_key,inner_zip_member=member,None
+        item=next((it for it in parsed['items'] if it['member']==item_key),None)
+        if item is None:raise ValueError(f'合并转发聊天记录中找不到编号为 {item_key} 的条目。')
+        if not item['media_kind']:raise ValueError(f'条目 {item_key} 是文字或非附件项，无需按内嵌附件读取。')
+        if inner_zip_member and item['datatype']!='8':
+            raise ValueError('仅合并转发中的压缩包文件支持 :: 语法读取内部成员。')
+
+        base=Path(self.source.db_dir).parent
+        chat_hash=hashlib.md5(loc['chat'].encode()).hexdigest() if loc.get('chat') else ''
+        ts=loc.get('time') or message.get('ts') or 0
+        months=list(dict.fromkeys([
+            datetime.fromtimestamp(ts).strftime('%Y-%m'),
+            datetime.fromtimestamp(ts,timezone.utc).strftime('%Y-%m'),
+        ])) if ts else []
+        dir0=record_dir_identifier(self._message_packed_info(loc))
+
+        rec_dirs=[]
+        if chat_hash:
+            if dir0:
+                for month in months:
+                    cand=base/'msg'/'attach'/chat_hash/month/'Rec'/dir0
+                    if cand.is_dir() and cand not in rec_dirs:rec_dirs.append(cand)
+                if not rec_dirs:
+                    chat_root=base/'msg'/'attach'/chat_hash
+                    if chat_root.is_dir():
+                        for cand in chat_root.glob('*/Rec/'+dir0):
+                            if cand.is_dir() and cand not in rec_dirs:rec_dirs.append(cand)
+            elif loc.get('local_id'):
+                prefix=f'{loc["local_id"]}_'
+                for month in months:
+                    rec_root=base/'msg'/'attach'/chat_hash/month/'Rec'
+                    if rec_root.is_dir():
+                        for cand in sorted(rec_root.iterdir()):
+                            if cand.is_dir() and cand.name.startswith(prefix) and cand not in rec_dirs:
+                                rec_dirs.append(cand)
+
+        md5=item['md5']
+        thumb_md5=item['thumb_md5']
+        hardlink=self.source.cache.get('hardlink/hardlink.db')
+
+        if item['datatype']=='2':
+            for rdir in rec_dirs:
+                for rel,quality in ((Path('Img')/item_key,'local_copy'),(Path('Img')/(item_key+'.dat'),'local_copy'),
+                                    (Path('Img')/(item_key+'_t'),'thumbnail'),(Path('Img')/(item_key+'_t.dat'),'thumbnail')):
+                    cand=rdir/rel
+                    if cand.is_file():return item,cand.resolve(),quality,None
+            if hardlink and (md5 or thumb_md5):
+                with closing(sqlite3.connect(hardlink)) as db:
+                    try:
+                        for target_md5,quality in ((md5,'local_copy'),(thumb_md5,'thumbnail')):
+                            if not target_md5:continue
+                            rows=db.execute('SELECT h.file_name,a.username,b.username FROM image_hardlink_info_v4 h '
+                                            'LEFT JOIN dir2id a ON a.rowid=h.dir1 LEFT JOIN dir2id b ON b.rowid=h.dir2 '
+                                            'WHERE lower(h.md5)=?',(target_md5,)).fetchall()
+                            for name,d1,d2 in rows:
+                                if not name or Path(name).name!=name or not d1 or not d2:continue
+                                cand=base/'msg'/'attach'/d1/d2/'Img'/name
+                                if cand.is_file():return item,cand.resolve(),quality,None
+                    except sqlite3.OperationalError:pass
+            raise FileNotFoundError('合并转发记录中的此图片尚未在微信下载或已被清理；请先在微信中打开该聊天记录查看图片后重试。')
+
+        if item['datatype']=='8':
+            for rdir in rec_dirs:
+                fdir=rdir/'F'/item_key
+                if not fdir.is_dir():continue
+                if item['filename']:
+                    exact=fdir/item['filename']
+                    if exact.is_file():
+                        if not md5 or _file_md5(exact)==md5:return item,exact.resolve(),'original_file',inner_zip_member
+                files=[p for p in sorted(fdir.iterdir()) if p.is_file()]
+                if md5:
+                    hits=[p for p in files if _file_md5(p)==md5]
+                    if len(hits)==1:return item,hits[0].resolve(),'original_file',inner_zip_member
+                elif len(files)==1:
+                    if item['size'] is None or files[0].stat().st_size==item['size']:
+                        return item,files[0].resolve(),'original_file',inner_zip_member
+            if hardlink and md5:
+                with closing(sqlite3.connect(hardlink)) as db:
+                    try:
+                        rows=db.execute('SELECT h.file_name,a.username,b.username FROM file_hardlink_info_v4 h '
+                                        'LEFT JOIN dir2id a ON a.rowid=h.dir1 LEFT JOIN dir2id b ON b.rowid=h.dir2 '
+                                        'WHERE lower(h.md5)=?',(md5,)).fetchall()
+                        for name,d1,d2 in rows:
+                            if not name or Path(name).name!=name:continue
+                            cand=(base/'msg'/'attach'/d1/d2/'File'/name) if (d1 and d2) else (base/'msg'/'file'/d1/name if d1 else None)
+                            if cand and cand.is_file() and _file_md5(cand)==md5:
+                                return item,cand.resolve(),'original_file',inner_zip_member
+                    except sqlite3.OperationalError:pass
+            raise FileNotFoundError('合并转发记录中的此文件尚未在微信下载或已被清理；请先在微信中打开该聊天记录点击下载后重试。')
+
+        if item['datatype']=='4':
+            for rdir in rec_dirs:
+                for rel,quality in ((Path('V')/(item_key+'_raw.mp4'),'original_video'),
+                                    (Path('V')/(item_key+'.mp4'),'local_video')):
+                    cand=rdir/rel
+                    if cand.is_file():return item,cand.resolve(),quality,None
+            if hardlink and md5:
+                with closing(sqlite3.connect(hardlink)) as db:
+                    try:
+                        rows=db.execute('SELECT h.file_name,a.username,b.username FROM video_hardlink_info_v4 h '
+                                        'LEFT JOIN dir2id a ON a.rowid=h.dir1 LEFT JOIN dir2id b ON b.rowid=h.dir2 '
+                                        'WHERE lower(h.md5)=?',(md5,)).fetchall()
+                        for name,d1,d2 in rows:
+                            if not name or Path(name).name!=name:continue
+                            for cand in ([base/'msg'/'attach'/d1/d2/'Video'/name] if (d1 and d2) else [])+([base/'msg'/'video'/d1/name] if d1 else []):
+                                if cand.is_file() and _file_md5(cand)==md5:return item,cand.resolve(),'local_video',None
+                    except sqlite3.OperationalError:pass
+            if md5:
+                vroot=base/'msg'/'video'
+                if vroot.is_dir():
+                    for hit in vroot.glob(f'*/{md5}*.mp4'):
+                        if hit.is_file() and _file_md5(hit)==md5:return item,hit.resolve(),'local_video',None
+            for rdir in rec_dirs:
+                for rel in (Path('Img')/(item_key+'_t'),Path('Img')/(item_key+'_t.dat')):
+                    cand=rdir/rel
+                    if cand.is_file():return item,cand.resolve(),'thumbnail',None
+            raise FileNotFoundError('合并转发记录中的此视频尚未在微信下载或已被清理；请先在微信中打开该聊天记录播放或下载后重试。')
+
+        raise FileNotFoundError('微信合并转发的语音未保存在本机，无法直接转写。')
 
     def _voice(self,loc,folder):
         hits=[]
@@ -405,6 +552,8 @@ class MediaReader:
         if existing:return existing|dict(verified=True,note='复用已校验的本机备份。')
         kind=loc.get('type',0)&0xffffffff
         if kind==49:
+            if is_merged_record(message.get('raw') or ''):
+                raise ValueError('合并转发聊天记录包含多条消息，暂不支持整条打包备份；请用 read_attachment 读取正文及内嵌附件。')
             if loc['account']!=self.source.account:raise ValueError('当前连接账户与消息不同。')
             path=self._file_path(message,loc);quality='original_file'
         elif kind==43:
@@ -440,7 +589,8 @@ class MediaReader:
             try:backup=verified_backup(self.store,m)
             except FileNotFoundError as exc:
                 backup=None;backup_note=str(exc)
-            if not backup and loc['account']!=self.source.account:raise ValueError('当前连接账户与这条消息的账户不同。')
+            if not backup and not (kind==49 and is_merged_record(m.get('raw') or '') and not member) and loc['account']!=self.source.account:
+                raise ValueError('当前连接账户与这条消息的账户不同。')
             if kind==3:
                 if backup:
                     original=path=Path(backup['path']);quality=backup['quality']
@@ -475,6 +625,53 @@ class MediaReader:
                     detail={k:v for k,v in document.items() if k!='parts'}|dict(parts=old_parts,filename=path.name,quality=quality,video_downloaded=True,video_path=str(path),method='视频音轨本地 Whisper 转写 + 关键帧识读')
                     text='\n\n'.join(old_parts[k] for k in sorted(old_parts,key=int))
                     status='ready' if len(old_parts)==document['total_units'] else 'partial'
+            elif kind==49 and is_merged_record(m.get('raw') or ''):
+                if member:
+                    item,target_path,quality,inner_zip_member=self._record_member_path(m,loc,member)
+                    path=target_path
+                    mfolder=folder/('record_'+hashlib.sha256(member.encode()).hexdigest()[:12])
+                    mfolder.mkdir(parents=True,exist_ok=True)
+                    if item['datatype']=='2':
+                        img_png=self._decode_image_file(target_path,mfolder/'image.png')
+                        reading=self.vision(img_png,force)
+                        document=dict(parts=[dict(index=0,text=reading)],total_units=1,unit='合并转发内嵌图片',start=0,next_start=None,page_size=1)
+                    elif item['datatype']=='4':
+                        if quality=='thumbnail':
+                            thumb_png=self._decode_image_file(target_path,mfolder/'thumbnail.png')
+                            reading='[仅本地封面缩略图：视频原文件尚未下载，以下仅为封面画面识读]\n'+self.vision(thumb_png,force)
+                            document=dict(parts=[dict(index=0,text=reading)],total_units=1,unit='视频封面缩略图',start=0,next_start=None,page_size=1)
+                        else:
+                            document=read_video(target_path,mfolder/'video',lambda p:self.vision(p,force),transcribe=self._transcribe_wav,start=start,count=2,force=force)
+                    else:
+                        actual=target_path
+                        if inner_zip_member:
+                            with zipfile.ZipFile(target_path) as archive:
+                                blob=archive.read(inner_zip_member)
+                            actual=mfolder/('zip_'+hashlib.sha256(inner_zip_member.encode()).hexdigest()[:12]+Path(inner_zip_member).suffix)
+                            actual.write_bytes(blob)
+                        document=read_document(actual,mfolder,lambda p:self.vision(p,force),start,transcribe=self._transcribe_wav,force=force)
+                    members=detail.setdefault('members',{})
+                    reading_rec=members.setdefault(member,{'parts':{}})
+                    reading_rec['parts'].update({str(p['index']):p['text'] for p in document['parts']})
+                    reading_rec['total_units']=document['total_units']
+                    reading_rec['page_size']=document.get('page_size',5)
+                    combined='\n\n'.join('[转发内嵌附件 '+name+']\n'+'\n'.join(v['parts'][k] for k in sorted(v['parts'],key=int)) for name,v in members.items())
+                    with self.store.connect() as db:
+                        current=db.execute('SELECT * FROM messages WHERE id=?',(message_id,)).fetchone()
+                        if current is None or message_digest(dict(current))!=message_digest(m):raise ValueError('读取期间消息发生变化，请重试。')
+                        db.execute('''INSERT INTO media VALUES (?,?,?,?,?,?,?) ON CONFLICT(message_id) DO UPDATE SET
+                            text=excluded.text,detail=excluded.detail,updated=excluded.updated''',
+                            (message_id,'ready',m['kind'],str(path),combined,json.dumps(detail,ensure_ascii=False),int(time.time())))
+                    self.store.set('context_dirty',True)
+                    is_zip_list=item['datatype']=='8' and not inner_zip_member and target_path.suffix.lower()=='.zip'
+                    return dict(message_id=message_id,status='listed' if is_zip_list else ('ready' if document['next_start'] is None else 'partial'),
+                                member=member,**document,text='\n\n'.join(p['text'] for p in document['parts']))
+                old_parts={} if force else detail.get('parts',{})
+                document=paginate_merged_record(m['raw'],start=start)
+                old_parts.update({str(p['index']):p['text'] for p in document['parts']})
+                detail={k:v for k,v in document.items() if k!='parts'}|dict(parts=old_parts,method='合并转发聊天记录 XML 解析')
+                text='\n\n'.join(old_parts[k] for k in sorted(old_parts,key=int))
+                status='ready' if len(old_parts)==document['total_units'] else 'partial'
             elif kind==49:
                 path=Path(backup['path']) if backup else self._file_path(m,loc)
                 if member:

@@ -14,6 +14,7 @@ from wechat_cli.core.messages import (
     _format_message_text, _load_name2id_maps, _resolve_sender_label,
     decompress_content, format_msg_type, find_msg_db_keys,
 )
+from .records import format_merged_record_text, is_merged_record
 
 
 class WeChatSource:
@@ -99,6 +100,8 @@ class WeChatSource:
                             group = "@chatroom" in chat
                             sender_hint, text = _format_message_text(lid, kind, raw, group, chat, name,
                                                                     self.names, lambda u, n: n.get(u, u))
+                            if (kind & 0xffffffff) == 49 and is_merged_record(raw):
+                                text = format_merged_record_text(raw) or text
                             sender = _resolve_sender_label(sid, sender_hint, group, chat, name,
                                                            self.names, senders, lambda u, n: n.get(u, u))
                             uid = hashlib.sha256((source + "/" + str(lid)).encode()).hexdigest()
