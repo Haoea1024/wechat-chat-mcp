@@ -171,7 +171,7 @@ python -m venv .venv
 | 工具 | 用途 |
 | --- | --- |
 | `sync_messages` | 立即将本机微信的新消息与会话目录增量同步到本地 SQLite（不调用模型） |
-| `project_status` | 查看同步与错误状态，默认开始新问题并返回 query_id；已连接微信且距上次同步超过 30 秒时自动增量同步；仅查静态状态可 `new_query=false, sync_if_stale=false` |
+| `project_status` | 查看同步与错误状态，默认开始新问题并返回 query_id；已连接微信时默认按需立即执行一次本机增量同步（不做后台定时同步）；仅查静态状态可 `new_query=false, sync_if_stale=false` |
 | `list_projects` | 默认仅项目 ID、名称、状态；include_details=true 获取旧版完整概览、事项和反馈 |
 | `configure_project` | 按用户明确要求添加或修改项目名称、别名、说明与跟踪状态，保存到本机 |
 | `discover_chats` | 首先按名称和已有项目关联发现候选；可开启内容匹配找遗漏会话，仅返回元数据，支持分页 |

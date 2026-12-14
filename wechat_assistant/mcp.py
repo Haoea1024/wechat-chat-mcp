@@ -79,7 +79,7 @@ def create_server(root=None):
 
     server = MeteredMCP("微信项目助理",instructions=(
         '当用户提出微信查询、询问群聊/私聊最新讨论、修改意见或跟踪项目最新进展时，主动调用微信 MCP 检索，不要要求用户手动截图或手动同步。'
-        '每个新问题先调用 project_status 取得新的 query_id（已连接微信且距上次同步超过 30 秒时会自动执行本机增量同步；刚收到新消息或刚下载附件也可调用 sync_messages 强制刷新），后续消息检索都传该 query_id，不能跨问题/对话沿用。'
+        '每个新问题先调用 project_status 取得新的 query_id（已连接微信时会按需立即执行一次本机增量同步拉取最新消息，不做后台定时同步；查询中途刚收到新消息或刚下载附件时也可调用 sync_messages 再次刷新），后续消息检索都传该 query_id，不能跨问题/对话沿用。'
         'already_returned且text_omitted表示本次查询已完整返回相同消息，复用先前原文；如先前原文已不在上下文，用get_messages(force=True)重读。'
         '已有项目先 get_project_brief 恢复资料，检查反馈变化与待复核标记，'
         '再 read_project_updates 查看新增/变更消息；已有范围够用时不重复发现全部群聊。没有资料或范围不清时 discover_chats 按群名/项目别名发现候选，'
@@ -112,14 +112,14 @@ def create_server(root=None):
             return {'ok': False, 'error': str(exc), 'note': '本机增量同步失败；仍可查阅此前已同步的历史记录，或检查电脑版微信登录与连接状态。'}
 
     @server.tool()
-    def project_status(new_query: bool=True, sync_if_stale: bool=True, max_sync_age: int=30) -> dict:
-        """查看同步与失败状态；新微信查询默认返回query_id，后续消息读取传同一标识避免重复原文，仅本次问题使用、24小时有效。当本机资料库已连接微信且距离上次同步超过 max_sync_age 秒（默认30秒）时，默认自动执行一次本地增量同步以获取最新消息（不调用模型）。只查静态运行状态可传 new_query=false, sync_if_stale=false。"""
+    def project_status(new_query: bool=True, sync_if_stale: bool=True, max_sync_age: int=0) -> dict:
+        """查看同步与失败状态；新微信查询默认返回query_id，后续消息读取传同一标识避免重复原文，仅本次问题使用、24小时有效。当本机资料库已连接微信时，默认按需立即执行一次本地增量同步以获取最新消息（不做后台定时同步，不调用模型）；可传 max_sync_age>0 跳过近期重复同步。只查静态运行状态可传 new_query=false, sync_if_stale=false。"""
         sync_refresh = None
         if sync_if_stale:
             previous = store.get('sync')
             if isinstance(previous, dict) and previous.get('directory'):
                 age = time.time() - (previous.get('at') or 0)
-                if age > max(0, max_sync_age):
+                if max_sync_age <= 0 or age >= max_sync_age:
                     try:
                         sync_refresh = _run_sync()
                     except Exception as exc:

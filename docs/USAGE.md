@@ -350,7 +350,7 @@ Codex 已有本机使用验证；WorkBuddy 5.9.3 已验证原生工具可见及�
 
 ## 7. 需要最新消息时
 
-新微信查询调用 `project_status()` 时，若距离上次同步超过 30 秒会自动在本地执行一次增量同步（不调用模型），智能体也可直接调用 `sync_messages()` 强制刷新。也可以按需在命令行手动更新：
+新微信查询调用 `project_status()` 时，会按需立即在本地执行一次增量同步（不做后台定时同步，不调用模型）；查询中途刚收到新消息时，智能体也可直接调用 `sync_messages()` 再次刷新。也可以按需在命令行手动更新：
 
 ```powershell
 .\.venv\Scripts\wechat-assistant.exe sync

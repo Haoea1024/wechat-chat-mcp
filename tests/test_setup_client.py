@@ -198,18 +198,23 @@ class ClientSetupTests(unittest.TestCase):
             self.assertEqual(0, len(calls))
             self.assertNotIn('sync_refresh', st0)
 
-            # 2. Seed a stale real sync record (5 minutes old) -> project_status auto-syncs!
-            store.set('sync', {'ok': True, 'at': int(time.time()) - 300, 'directory': {'self_username': 'me'}})
+            # 2. Seed a real sync record -> every default project_status() syncs on demand immediately
+            store.set('sync', {'ok': True, 'at': int(time.time()), 'directory': {'self_username': 'me'}})
             with patch('wechat_assistant.source.WeChatSource', FakeSource):
                 st1 = await call_json('project_status')
-                # Calling again immediately skips redundant sync (within 30s window)
                 st2 = await call_json('project_status')
+                # Explicit max_sync_age skips redundant sync within the window
+                st_cool = await call_json('project_status', {'max_sync_age': 60})
+                # sync_if_stale=False skips sync completely
+                st_static = await call_json('project_status', {'new_query': False, 'sync_if_stale': False})
                 # Calling sync_messages forces an immediate sync
                 forced = await call_json('sync_messages')
-            self.assertEqual(2, len(calls))
+            self.assertEqual(3, len(calls))
             self.assertTrue(st1['sync_refresh']['ok'])
             self.assertEqual(3, st1['sync_refresh']['new_or_changed'])
-            self.assertNotIn('sync_refresh', st2)
+            self.assertTrue(st2['sync_refresh']['ok'])
+            self.assertNotIn('sync_refresh', st_cool)
+            self.assertNotIn('sync_refresh', st_static)
             self.assertTrue(forced['ok'])
 
             # 3. Sync failure never breaks project_status; error is reported cleanly
