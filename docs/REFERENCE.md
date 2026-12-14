@@ -170,7 +170,8 @@ python -m venv .venv
 
 | 工具 | 用途 |
 | --- | --- |
-| `project_status` | 查看同步与错误状态，默认开始新问题并返回 query_id；仅查看状态可 new_query=false |
+| `sync_messages` | 立即将本机微信的新消息与会话目录增量同步到本地 SQLite（不调用模型） |
+| `project_status` | 查看同步与错误状态，默认开始新问题并返回 query_id；已连接微信且距上次同步超过 30 秒时自动增量同步；仅查静态状态可 `new_query=false, sync_if_stale=false` |
 | `list_projects` | 默认仅项目 ID、名称、状态；include_details=true 获取旧版完整概览、事项和反馈 |
 | `configure_project` | 按用户明确要求添加或修改项目名称、别名、说明与跟踪状态，保存到本机 |
 | `discover_chats` | 首先按名称和已有项目关联发现候选；可开启内容匹配找遗漏会话，仅返回元数据，支持分页 |
@@ -214,7 +215,7 @@ flowchart LR
     H[用户明确反馈] --> C
 ```
 
-MCP 读取已经同步的记录，不会因为一次查询就自动把手机端全部历史同步到电脑，也不会自动调用本项目的 `sync` 命令。需要新消息时，先运行 `sync`，或启用附加后台持续采集。
+MCP 在每次新问题调用 `project_status` 时（若本地库已连接微信且距上次同步超过 30 秒）会自动执行一次本地增量同步，也可直接调用 `sync_messages` 立即拉取最新记录；同步只读取电脑版微信本地数据库，不会自动把手机端未同步到电脑的历史拉下来，也不调用模型。如需持续后台采集，仍可运行 `serve`。
 
 群名用于优先发现，不是唯一筛选条件。`discover_chats(include_content_matches=True)` 可在本地按消息和已缓存附件内容搜索遗漏会话，仍不返回全文。确定范围后用 `search_messages`、`read_conversation` 或 `get_project_context` 阅读；证据足够即可停止，无需为了翻完分页读取整个项目历史。
 

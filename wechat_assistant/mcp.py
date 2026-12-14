@@ -42,6 +42,16 @@ def create_server(root=None):
     from .usage import record,result_size,text_size,summary
     from .query_reads import start as start_query,finish as finish_query
     import json
+    import threading
+    import time
+
+    sync_lock = threading.Lock()
+
+    def _run_sync():
+        from .source import WeChatSource
+        with sync_lock:
+            _, current = load(root)
+            return WeChatSource(root, current).sync(store, current['history_days'])
 
     class MeteredMCP(FastMCP):
         async def call_tool(self,name,arguments):
@@ -68,7 +78,8 @@ def create_server(root=None):
             return result
 
     server = MeteredMCP("微信项目助理",instructions=(
-        '仅在用户提出微信查询任务后检索。每个新问题先project_status取得新的query_id，后续消息检索都传该标识，不能跨问题/对话沿用。'
+        '当用户提出微信查询、询问群聊/私聊最新讨论、修改意见或跟踪项目最新进展时，主动调用微信 MCP 检索，不要要求用户手动截图或手动同步。'
+        '每个新问题先调用 project_status 取得新的 query_id（已连接微信且距上次同步超过 30 秒时会自动执行本机增量同步；刚收到新消息或刚下载附件也可调用 sync_messages 强制刷新），后续消息检索都传该 query_id，不能跨问题/对话沿用。'
         'already_returned且text_omitted表示本次查询已完整返回相同消息，复用先前原文；如先前原文已不在上下文，用get_messages(force=True)重读。'
         '已有项目先 get_project_brief 恢复资料，检查反馈变化与待复核标记，'
         '再 read_project_updates 查看新增/变更消息；已有范围够用时不重复发现全部群聊。没有资料或范围不清时 discover_chats 按群名/项目别名发现候选，'
@@ -93,15 +104,36 @@ def create_server(root=None):
         return summary(store,days)
 
     @server.tool()
-    def project_status(new_query: bool=True) -> dict:
-        """查看同步与失败状态；新微信查询默认返回query_id，后续消息读取传同一标识避免重复原文，仅本次问题使用、24小时有效。只查运行状态可new_query=false。数据可能不完整。"""
+    def sync_messages() -> dict:
+        """立即将本机微信的新消息与会话目录增量同步到本地 SQLite（不调用模型）。当需要获取刚刚收到的微信聊天记录或新下载附件前的最新索引时调用；若微信未登录或密钥失效会如实返回错误。"""
+        try:
+            return _run_sync()
+        except Exception as exc:
+            return {'ok': False, 'error': str(exc), 'note': '本机增量同步失败；仍可查阅此前已同步的历史记录，或检查电脑版微信登录与连接状态。'}
+
+    @server.tool()
+    def project_status(new_query: bool=True, sync_if_stale: bool=True, max_sync_age: int=30) -> dict:
+        """查看同步与失败状态；新微信查询默认返回query_id，后续消息读取传同一标识避免重复原文，仅本次问题使用、24小时有效。当本机资料库已连接微信且距离上次同步超过 max_sync_age 秒（默认30秒）时，默认自动执行一次本地增量同步以获取最新消息（不调用模型）。只查静态运行状态可传 new_query=false, sync_if_stale=false。"""
+        sync_refresh = None
+        if sync_if_stale:
+            previous = store.get('sync')
+            if isinstance(previous, dict) and previous.get('directory'):
+                age = time.time() - (previous.get('at') or 0)
+                if age > max(0, max_sync_age):
+                    try:
+                        sync_refresh = _run_sync()
+                    except Exception as exc:
+                        sync_refresh = {'ok': False, 'error': str(exc)}
         _, current = load(root)
-        return store.status() | dict(model_mode=current['provider'],
+        result = store.status() | dict(model_mode=current['provider'],
             query_id=start_query(store) if new_query else None,
             project_query_completion=SAVE_HINT,
             background_analysis=current['provider']!='client' and current.get('background_analysis',False),
             analysis_note='客户端模式下 pending/analysis 是独立后台的历史状态，不要求清空，也不要求安装 Codex CLI；按需查询并保存资料。'
                 if current['provider']=='client' else '独立模型模式；后台状态与当前客户端是否接通分别判断。')
+        if sync_refresh is not None:
+            result['sync_refresh'] = sync_refresh
+        return result
 
     @server.tool()
     def list_projects(include_details: bool=False) -> list:

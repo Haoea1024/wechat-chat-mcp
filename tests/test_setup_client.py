@@ -163,6 +163,67 @@ class ClientSetupTests(unittest.TestCase):
                 register_antigravity(path, self.spec)
             self.assertEqual(path.read_text('utf-8'), contents)
 
+    def test_project_status_auto_syncs_when_stale_and_sync_messages_tool_works(self):
+        import asyncio
+        import time
+        from wechat_assistant.mcp import create_server
+        from wechat_assistant.store import Store
+
+        data_dir = self.root / 'sync_test'
+        data_dir.mkdir()
+        store = Store(data_dir)
+        server = create_server(data_dir)
+
+        async def call_json(name, args=None):
+            res = await server.call_tool(name, args or {})
+            blocks = res[0] if isinstance(res, tuple) else res
+            return json.loads(blocks[0].text)
+
+        calls = []
+        class FakeSource:
+            def __init__(self, root, config):
+                pass
+            def sync(self, s, days=30):
+                calls.append(days)
+                now = int(time.time())
+                out = {'ok': True, 'at': now, 'new_or_changed': 3, 'conversations': 2,
+                       'directory': {'at': now, 'roster_available': True, 'self_username': 'me'}}
+                s.set('sync', out)
+                return out
+
+        async def check():
+            # 1. Never-synced isolated DB must NOT auto-sync
+            with patch('wechat_assistant.source.WeChatSource', FakeSource):
+                st0 = await call_json('project_status')
+            self.assertEqual(0, len(calls))
+            self.assertNotIn('sync_refresh', st0)
+
+            # 2. Seed a stale real sync record (5 minutes old) -> project_status auto-syncs!
+            store.set('sync', {'ok': True, 'at': int(time.time()) - 300, 'directory': {'self_username': 'me'}})
+            with patch('wechat_assistant.source.WeChatSource', FakeSource):
+                st1 = await call_json('project_status')
+                # Calling again immediately skips redundant sync (within 30s window)
+                st2 = await call_json('project_status')
+                # Calling sync_messages forces an immediate sync
+                forced = await call_json('sync_messages')
+            self.assertEqual(2, len(calls))
+            self.assertTrue(st1['sync_refresh']['ok'])
+            self.assertEqual(3, st1['sync_refresh']['new_or_changed'])
+            self.assertNotIn('sync_refresh', st2)
+            self.assertTrue(forced['ok'])
+
+            # 3. Sync failure never breaks project_status; error is reported cleanly
+            store.set('sync', {'ok': True, 'at': int(time.time()) - 300, 'directory': {'self_username': 'me'}})
+            with patch('wechat_assistant.source.WeChatSource', side_effect=RuntimeError('微信未登录')):
+                st_err = await call_json('project_status')
+                sync_err = await call_json('sync_messages')
+            self.assertFalse(st_err['sync_refresh']['ok'])
+            self.assertIn('微信未登录', st_err['sync_refresh']['error'])
+            self.assertIsNotNone(st_err['query_id'])
+            self.assertFalse(sync_err['ok'])
+
+        asyncio.run(check())
+
 
 if __name__ == '__main__':
     unittest.main()
